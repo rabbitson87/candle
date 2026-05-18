@@ -1,9 +1,9 @@
-use crate::metal::{Buffer, ComputePipeline, Fence};
+use crate::metal::{Buffer, ComputePipeline, Fence, IndirectCommandBuffer};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{
     MTLBarrierScope, MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder,
-    MTLComputeCommandEncoder, MTLSize,
+    MTLComputeCommandEncoder, MTLResource as MTLResourceTrait, MTLResourceUsage, MTLSize,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -176,6 +176,82 @@ impl ComputeCommandEncoder {
     /// Update a fence after commands complete.
     pub fn update_fence(&self, fence: &Fence) {
         self.raw.updateFence(fence.raw());
+    }
+
+    /// Mark a buffer as used by an upcoming `execute_commands_in_buffer`
+    /// dispatch. ICB-recorded commands don't go through `setBuffer` on the
+    /// encoder, so the encoder doesn't see the resource hazard automatically.
+    /// Call this before `execute_commands_in_buffer` for every buffer the
+    /// ICB's commands will read or write.
+    pub fn use_buffer_for_icb(&self, buffer: &Buffer, usage: MTLResourceUsage) {
+        let res: &ProtocolObject<dyn MTLResourceTrait> = ProtocolObject::from_ref(buffer.as_ref());
+        self.raw.useResource_usage(res, usage);
+    }
+
+    /// Plural variant of [`Self::use_buffer_for_icb`] — declares N buffers
+    /// resident in a single FFI call via `useResources:count:usage:`. For
+    /// per-Linear ICB integration where each forward declares 7-8 buffers,
+    /// this drops the per-call FFI overhead from N to 1, which is the
+    /// dominant CPU cost at small ICB N (PoC #1: N=1 was -2.87% solely
+    /// because of `useResource` overhead).
+    pub fn use_buffers_for_icb(&self, buffers: &[&Buffer], usage: MTLResourceUsage) {
+        if buffers.is_empty() {
+            return;
+        }
+        use std::ptr::NonNull;
+        let resources: Vec<NonNull<ProtocolObject<dyn MTLResourceTrait>>> = buffers
+            .iter()
+            .map(|b| {
+                let res: &ProtocolObject<dyn MTLResourceTrait> =
+                    ProtocolObject::from_ref(b.as_ref());
+                NonNull::from(res)
+            })
+            .collect();
+        unsafe {
+            let ptr = NonNull::new_unchecked(resources.as_ptr() as *mut _);
+            self.raw
+                .useResources_count_usage(ptr, resources.len(), usage);
+        }
+    }
+
+    /// Execute the first `count` commands of an ICB. The ICB's commands run
+    /// as if they were directly encoded, but the per-dispatch CPU encoding
+    /// cost is paid once at ICB record time instead of every replay.
+    pub fn execute_commands_in_buffer(&self, icb: &IndirectCommandBuffer, count: usize) {
+        unsafe {
+            self.raw.executeCommandsInBuffer_withRange(
+                icb.as_ref(),
+                NSRange {
+                    location: 0,
+                    length: count,
+                },
+            );
+        }
+    }
+
+    /// Execute `length` commands starting at `start` in the ICB. Use this
+    /// when chaining multiple sub-ranges of one ICB inside the same
+    /// encoder — separate `executeCommandsInBuffer_withRange` calls in one
+    /// encoder are serialized by Metal's hazard tracking, providing an
+    /// implicit barrier between them. Required when the ICB's commands
+    /// have inter-command data dependencies (e.g., slot N writes a buffer
+    /// that slot N+1 reads); `MTLIndirectCommandType::ConcurrentDispatch`
+    /// does NOT insert barriers within a single execute call.
+    pub fn execute_commands_in_buffer_range(
+        &self,
+        icb: &IndirectCommandBuffer,
+        start: usize,
+        length: usize,
+    ) {
+        unsafe {
+            self.raw.executeCommandsInBuffer_withRange(
+                icb.as_ref(),
+                NSRange {
+                    location: start,
+                    length,
+                },
+            );
+        }
     }
 
     pub fn end_encoding(&self) {

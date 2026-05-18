@@ -183,6 +183,13 @@ impl Commands {
         Ok(CommandsGuard { guard: state_guard })
     }
 
+    /// Borrow the underlying single command queue. Exposed so external
+    /// crates (e.g. MPSGraph FFI) can submit to the same queue Candle uses,
+    /// preserving in-order execution and avoiding cross-queue races.
+    pub fn command_queue(&self) -> &CommandQueue {
+        &self.command_queue
+    }
+
     pub fn blit_command_encoder(&self) -> Result<BlitCommandsGuard<'_>, MetalKernelError> {
         let mut state_guard = self.state.lock().unwrap();
         let count = self.compute_count.fetch_add(1, Ordering::Relaxed);

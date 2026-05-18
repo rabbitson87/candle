@@ -159,6 +159,13 @@ impl MetalDevice {
         Ok(command_encoder)
     }
 
+    /// Clone the underlying single command queue. Exposed so external crates
+    /// (e.g. MPSGraph FFI) can submit work to the same queue Candle uses,
+    /// preserving in-order execution and avoiding cross-queue races.
+    pub fn command_queue(&self) -> candle_metal_kernels::metal::CommandQueue {
+        self.commands.command_queue().clone()
+    }
+
     pub fn blit_command_encoder(&self) -> Result<BlitCommandsGuard<'_>> {
         let command_encoder = self
             .commands

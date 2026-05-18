@@ -5,8 +5,12 @@
 
 pub mod audio;
 pub mod config;
+pub mod config_e4b;
 pub mod multimodal_embedding;
 pub mod text;
+pub mod text_e4b;
+#[cfg(feature = "turboquant")]
+pub mod tq_gpu;
 pub mod vision;
 
 use candle::{DType, Result, Tensor, D};

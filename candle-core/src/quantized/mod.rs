@@ -658,6 +658,202 @@ impl QTensor {
         self.storage.data()
     }
 
+    /// Concatenate quantized tensors along `dim` without dequantizing them.
+    pub fn cat(qtensors: &[&Self], dim: usize) -> Result<Self> {
+        let Some(first) = qtensors.first() else {
+            crate::bail!("cannot concatenate an empty list of quantized tensors")
+        };
+        if first.rank() == 0 {
+            crate::bail!("cannot concatenate scalar quantized tensors")
+        }
+        if dim >= first.rank() {
+            crate::bail!(
+                "dimension {} out of range for quantized tensor with rank {}",
+                dim,
+                first.rank()
+            )
+        }
+
+        let dtype = first.dtype();
+        let device = first.device();
+        let dims = first.shape().dims();
+        let block_size = dtype.block_size();
+        let type_size = dtype.type_size();
+        let prefix_elems = dims[..dim].iter().product::<usize>().max(1);
+
+        let mut out_dims = dims.to_vec();
+        out_dims[dim] = 0;
+        let mut chunks = Vec::with_capacity(qtensors.len());
+        let mut total_bytes = 0usize;
+
+        for qtensor in qtensors {
+            if qtensor.dtype() != dtype {
+                crate::bail!(
+                    "cannot concatenate quantized tensors with different dtypes: {:?} vs {:?}",
+                    dtype,
+                    qtensor.dtype()
+                )
+            }
+            if qtensor.device().location() != device.location() {
+                crate::bail!(
+                    "cannot concatenate quantized tensors on different devices: {:?} vs {:?}",
+                    device.location(),
+                    qtensor.device().location()
+                )
+            }
+            if qtensor.rank() != first.rank() {
+                crate::bail!(
+                    "cannot concatenate quantized tensors with different ranks: {} vs {}",
+                    first.rank(),
+                    qtensor.rank()
+                )
+            }
+            for (axis, (&lhs_dim, &rhs_dim)) in dims.iter().zip(qtensor.shape().dims()).enumerate()
+            {
+                if axis != dim && lhs_dim != rhs_dim {
+                    crate::bail!(
+                        "cannot concatenate quantized tensors with mismatched shapes {:?} and {:?} on dim {}",
+                        first.shape(),
+                        qtensor.shape(),
+                        dim
+                    )
+                }
+            }
+
+            let suffix_elems = qtensor.shape().dims()[dim..].iter().product::<usize>();
+            if !suffix_elems.is_multiple_of(block_size) {
+                crate::bail!(
+                    "quantized tensor suffix from dim {} must be divisible by block size {}: {:?}",
+                    dim,
+                    block_size,
+                    qtensor.shape()
+                )
+            }
+            let chunk_bytes = suffix_elems / block_size * type_size;
+            let data = qtensor.data()?;
+            if data.len() != prefix_elems * chunk_bytes {
+                crate::bail!(
+                    "unexpected quantized storage size for {:?}: got {}, expected {}",
+                    qtensor.shape(),
+                    data.len(),
+                    prefix_elems * chunk_bytes
+                )
+            }
+            total_bytes += data.len();
+            out_dims[dim] += qtensor.shape().dims()[dim];
+            chunks.push((data, chunk_bytes));
+        }
+
+        let mut data = Vec::with_capacity(total_bytes);
+        for prefix_idx in 0..prefix_elems {
+            for (chunk, chunk_bytes) in &chunks {
+                let start = prefix_idx * *chunk_bytes;
+                let end = start + *chunk_bytes;
+                data.extend_from_slice(&chunk[start..end]);
+            }
+        }
+
+        ggml_file::qtensor_from_ggml(dtype, &data, out_dims, &device)
+    }
+
+    /// Dequantize only the specified rows from a 2D quantized tensor.
+    ///
+    /// This is the quantized equivalent of `ggml_get_rows`: instead of
+    /// dequantizing the entire tensor (e.g. 2.7GB for 262144×5376 F16),
+    /// only the requested rows are dequantized on-demand (~10KB per row).
+    ///
+    /// Returns an F32 tensor of shape `[indices.len(), row_dim]`.
+    /// Requires: tensor is 2D, row_dim is a multiple of the block size.
+    ///
+    /// On Metal: uses GPU kernel (zero CPU→GPU copy for the weight data).
+    /// On CPU: uses block-level dequantization.
+    pub fn dequantize_rows(&self, indices: &[u32], device: &Device) -> Result<Tensor> {
+        let dims = self.shape.dims();
+        if dims.len() != 2 {
+            crate::bail!("dequantize_rows requires a 2D tensor, got {:?}", self.shape);
+        }
+        let n_rows = dims[0];
+        let row_dim = dims[1];
+        let dtype = self.dtype();
+        let block_size = dtype.block_size();
+        if !row_dim.is_multiple_of(block_size) {
+            crate::bail!(
+                "row_dim {} is not a multiple of block_size {} for {:?}",
+                row_dim,
+                block_size,
+                dtype
+            );
+        }
+
+        // Metal path: use GPU kernel directly (no CPU→GPU copy needed)
+        #[cfg(feature = "metal")]
+        if let QStorage::Metal(metal_storage) = &self.storage {
+            let metal_out = metal_storage.dequantize_rows(indices, row_dim, n_rows)?;
+            let n_indices = indices.len();
+            let none = crate::op::BackpropOp::none();
+            return Ok(crate::tensor::from_storage(
+                Storage::Metal(metal_out),
+                (n_indices, row_dim),
+                none,
+                false,
+            ));
+        }
+
+        // CPU fallback path
+        let blocks_per_row = row_dim / block_size;
+        let type_size = dtype.type_size();
+        let bytes_per_row = blocks_per_row * type_size;
+
+        let data = self.data()?;
+        let n_indices = indices.len();
+        let mut output = vec![0f32; n_indices * row_dim];
+
+        macro_rules! dequant_rows {
+            ($block_ty:ty) => {{
+                for (out_row, &idx) in indices.iter().enumerate() {
+                    let idx = idx as usize;
+                    if idx >= n_rows {
+                        crate::bail!("row index {} out of bounds (n_rows={})", idx, n_rows);
+                    }
+                    let byte_offset = idx * bytes_per_row;
+                    let row_bytes = &data[byte_offset..byte_offset + bytes_per_row];
+                    let blocks: &[$block_ty] = unsafe {
+                        std::slice::from_raw_parts(
+                            row_bytes.as_ptr() as *const $block_ty,
+                            blocks_per_row,
+                        )
+                    };
+                    let out_slice = &mut output[out_row * row_dim..(out_row + 1) * row_dim];
+                    <$block_ty as k_quants::GgmlType>::to_float(blocks, out_slice);
+                }
+            }};
+        }
+
+        use k_quants::*;
+        match dtype {
+            GgmlDType::Q4_0 => dequant_rows!(BlockQ4_0),
+            GgmlDType::Q4_1 => dequant_rows!(BlockQ4_1),
+            GgmlDType::Q5_0 => dequant_rows!(BlockQ5_0),
+            GgmlDType::Q5_1 => dequant_rows!(BlockQ5_1),
+            GgmlDType::Q8_0 => dequant_rows!(BlockQ8_0),
+            GgmlDType::Q8_1 => dequant_rows!(BlockQ8_1),
+            GgmlDType::Q2K => dequant_rows!(BlockQ2K),
+            GgmlDType::Q3K => dequant_rows!(BlockQ3K),
+            GgmlDType::Q4K => dequant_rows!(BlockQ4K),
+            GgmlDType::Q5K => dequant_rows!(BlockQ5K),
+            GgmlDType::Q6K => dequant_rows!(BlockQ6K),
+            GgmlDType::Q8K => dequant_rows!(BlockQ8K),
+            GgmlDType::F32 | GgmlDType::F16 | GgmlDType::BF16 => {
+                crate::bail!(
+                    "dequantize_rows not needed for {:?}, use index_select",
+                    dtype
+                );
+            }
+        }
+
+        Tensor::from_vec(output, (n_indices, row_dim), &Device::Cpu)?.to_device(device)
+    }
+
     pub fn indexed_moe_forward(&self, x: &Tensor, ids: &Tensor) -> Result<Tensor> {
         match &self.storage {
             QStorage::Cuda(s) => match (&*x.storage(), &*ids.storage()) {

@@ -55,6 +55,12 @@ impl Cache {
         self.all_data = None;
     }
 
+    /// Roll back to a previous sequence length (for speculative decoding).
+    /// Data beyond this length is logically discarded but not deallocated.
+    pub fn set_current_seq_len(&mut self, len: usize) {
+        self.current_seq_len = len;
+    }
+
     pub fn append(&mut self, src: &Tensor) -> Result<()> {
         let seq_len = src.dim(self.dim)?;
         // This doesn't seem very idiomatic but because the creation can fail, it's tricky to use
@@ -147,6 +153,17 @@ impl KvCache {
     pub fn reset(&mut self) {
         self.k.reset();
         self.v.reset();
+    }
+
+    /// Roll back so that at most `n_keep` tokens remain. Used by speculative
+    /// decoding to discard rejected tail tokens after a verify batch. Bytes
+    /// past `n_keep` stay allocated and will be overwritten on the next
+    /// `append`. No-op if the current length is already ≤ `n_keep`.
+    pub fn truncate(&mut self, n_keep: usize) {
+        let cur = self.k.current_seq_len();
+        let new = n_keep.min(cur);
+        self.k.set_current_seq_len(new);
+        self.v.set_current_seq_len(new);
     }
 }
 

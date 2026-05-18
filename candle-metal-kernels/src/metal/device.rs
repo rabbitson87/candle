@@ -3,7 +3,10 @@ use crate::{
 };
 use objc2::{rc::Retained, runtime::AnyObject, runtime::ProtocolObject};
 use objc2_foundation::NSString;
-use objc2_metal::{MTLCompileOptions, MTLCopyAllDevices, MTLCreateSystemDefaultDevice, MTLDevice};
+use objc2_metal::{
+    MTLCompileOptions, MTLComputePipelineDescriptor, MTLCopyAllDevices,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLPipelineOption,
+};
 use std::{ffi::c_void, ptr};
 
 /// Metal device type classification based on Apple Silicon architecture.
@@ -121,6 +124,30 @@ impl Device {
         let raw = self
             .as_ref()
             .newComputePipelineStateWithFunction_error(function.as_ref())
+            .map_err(|e| MetalKernelError::FailedToCreatePipeline(e.to_string()))?;
+        Ok(ComputePipeline::new(raw))
+    }
+
+    /// Create a compute pipeline with `supportIndirectCommandBuffers=true`
+    /// so the resulting pipeline can be referenced from
+    /// `MTLIndirectComputeCommand::setComputePipelineState`. Plain
+    /// function-based pipelines crash at that call site (validated 2026-05-10
+    /// in Phase 17 PoC #1). Use this constructor for any kernel intended
+    /// to be replayed via `executeCommandsInBuffer`.
+    pub fn new_compute_pipeline_state_with_function_for_icb(
+        &self,
+        function: &Function,
+    ) -> Result<ComputePipeline, MetalKernelError> {
+        let desc = MTLComputePipelineDescriptor::new();
+        desc.setComputeFunction(Some(function.as_ref()));
+        desc.setSupportIndirectCommandBuffers(true);
+        let raw = self
+            .as_ref()
+            .newComputePipelineStateWithDescriptor_options_reflection_error(
+                &desc,
+                MTLPipelineOption::None,
+                None,
+            )
             .map_err(|e| MetalKernelError::FailedToCreatePipeline(e.to_string()))?;
         Ok(ComputePipeline::new(raw))
     }

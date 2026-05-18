@@ -261,6 +261,117 @@ test_device!(quantized_matmul, qmm_cpu, qmm_cuda, qmm_metal);
 test_device!(quantized_matmul_neg, qmm_n_cpu, qmm_n_cuda, qmm_n_metal);
 test_device!(qmm_batch, qmm_b_cpu, qmm_b_cuda, qmm_b_metal);
 
+fn qtensor_cat_dim0(device: &Device) -> Result<()> {
+    let lhs = Tensor::from_vec(
+        (0..2 * 256).map(|i| (i as f32 - 200.) / 50.).collect(),
+        (2, 256),
+        device,
+    )?;
+    let rhs = Tensor::from_vec(
+        (0..3 * 256).map(|i| (i as f32 - 300.) / 75.).collect(),
+        (3, 256),
+        device,
+    )?;
+
+    let lhs_q = quantized::QTensor::quantize(&lhs, GgmlDType::Q4K)?;
+    let rhs_q = quantized::QTensor::quantize(&rhs, GgmlDType::Q4K)?;
+    let cat_q = quantized::QTensor::cat(&[&lhs_q, &rhs_q], 0)?;
+    assert_eq!(cat_q.shape().dims(), [5, 256]);
+
+    let mut expected_bytes = lhs_q.data()?.into_owned();
+    expected_bytes.extend_from_slice(rhs_q.data()?.as_ref());
+    assert_eq!(cat_q.data()?.as_ref(), expected_bytes.as_slice());
+
+    let expected = Tensor::cat(&[&lhs_q.dequantize(device)?, &rhs_q.dequantize(device)?], 0)?;
+    let got = cat_q.dequantize(device)?;
+    let diff = (&got - &expected)?.abs()?.sum_all()?.to_scalar::<f32>()?;
+    assert_eq!(diff, 0.0);
+    Ok(())
+}
+
+fn qtensor_cat_dim1(device: &Device) -> Result<()> {
+    let lhs = Tensor::from_vec(
+        (0..2 * 2 * 256)
+            .map(|i| ((i % 137) as f32 - 68.) / 29.)
+            .collect(),
+        (2, 2, 256),
+        device,
+    )?;
+    let rhs = Tensor::from_vec(
+        (0..2 * 256)
+            .map(|i| ((i % 113) as f32 - 56.) / 23.)
+            .collect(),
+        (2, 1, 256),
+        device,
+    )?;
+
+    let lhs_q = quantized::QTensor::quantize(&lhs, GgmlDType::Q4K)?;
+    let rhs_q = quantized::QTensor::quantize(&rhs, GgmlDType::Q4K)?;
+    let cat_q = quantized::QTensor::cat(&[&lhs_q, &rhs_q], 1)?;
+    assert_eq!(cat_q.shape().dims(), [2, 3, 256]);
+
+    let expected = Tensor::cat(&[&lhs_q.dequantize(device)?, &rhs_q.dequantize(device)?], 1)?;
+    let got = cat_q.dequantize(device)?;
+    let diff = (&got - &expected)?.abs()?.sum_all()?.to_scalar::<f32>()?;
+    assert_eq!(diff, 0.0);
+    Ok(())
+}
+
+fn qtensor_dequantize_rows(device: &Device) -> Result<()> {
+    let src = Tensor::from_vec(
+        (0..6 * 256)
+            .map(|i| ((i % 173) as f32 - 86.) / 19.)
+            .collect(),
+        (6, 256),
+        device,
+    )?;
+    let qtensor = quantized::QTensor::quantize(&src, GgmlDType::Q4K)?;
+    let indices = [4u32, 1, 4, 0];
+    let index_tensor = Tensor::new(indices.to_vec(), device)?;
+
+    let got = qtensor.dequantize_rows(&indices, device)?;
+    let expected = qtensor.dequantize(device)?.index_select(&index_tensor, 0)?;
+    let diff = (&got - &expected)?.abs()?.sum_all()?.to_scalar::<f32>()?;
+    assert_eq!(got.shape().dims(), [indices.len(), 256]);
+    assert_eq!(diff, 0.0);
+    Ok(())
+}
+
+#[test]
+fn qtensor_dequantize_rows_out_of_bounds() -> Result<()> {
+    let device = Device::Cpu;
+    let src = Tensor::from_vec(
+        (0..3 * 256).map(|i| i as f32 / 17.).collect(),
+        (3, 256),
+        &device,
+    )?;
+    let qtensor = quantized::QTensor::quantize(&src, GgmlDType::Q4K)?;
+    let err = qtensor
+        .dequantize_rows(&[3], &device)
+        .expect_err("out-of-bounds row access should fail");
+    assert!(err.to_string().contains("out of bounds"));
+    Ok(())
+}
+
+test_device!(
+    qtensor_cat_dim0,
+    qtensor_cat_dim0_cpu,
+    qtensor_cat_dim0_cuda,
+    qtensor_cat_dim0_metal
+);
+test_device!(
+    qtensor_cat_dim1,
+    qtensor_cat_dim1_cpu,
+    qtensor_cat_dim1_cuda,
+    qtensor_cat_dim1_metal
+);
+test_device!(
+    qtensor_dequantize_rows,
+    qtensor_dequantize_rows_cpu,
+    qtensor_dequantize_rows_cuda,
+    qtensor_dequantize_rows_metal
+);
+
 fn quantize_q4_0(device: &Device) -> Result<()> {
     let src = (0..32 * 4).map(|v| v as f32).collect::<Vec<_>>();
 
@@ -1090,7 +1201,10 @@ fn ggml_matmul_error_test_<T: GgmlType>(a: &[f32], b: &[f32], err_m: f32) -> Res
         let error = (result - reference_result).abs() / length as f32;
         let ggml_error = ggml_reference_matmul_error(T::DTYPE)? * err_m;
         if !error.is_finite() || error > GGML_MAX_DOT_PRODUCT_ERROR {
-            bail!("Dot product with dtype {:?} error {error} exceeds max error {GGML_MAX_DOT_PRODUCT_ERROR}. Source: {source}", T::DTYPE);
+            bail!(
+                "Dot product with dtype {:?} error {error} exceeds max error {GGML_MAX_DOT_PRODUCT_ERROR}. Source: {source}",
+                T::DTYPE
+            );
         }
         // We diverge slightly due to different rounding behavior / f16 to f32 conversions in GGML
         // => we use a slightly higher error threshold

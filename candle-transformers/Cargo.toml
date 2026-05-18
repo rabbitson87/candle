@@ -33,3 +33,8 @@ cudnn = ["candle/cudnn", "candle-nn/cudnn"]
 flash-attn = ["cuda", "dep:candle-flash-attn"]
 mkl = ["dep:intel-mkl-src", "candle/mkl", "candle-nn/mkl"]
 metal = ["candle/metal", "candle-nn/metal"]
+# turboquant feature retained for cfg-gated source blocks in gemma4/text_e4b.rs;
+# the actual lumen-core / turboquant-cache deps live in the lumen-rs workspace,
+# not here, to avoid a circular path dependency when this crate is consumed via
+# its git URL.
+turboquant = []
